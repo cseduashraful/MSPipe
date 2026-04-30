@@ -199,3 +199,9 @@ partition_table.txt
 .DS_Store
 
 *.npy
+
+# Local Unity / editable-install artifacts
+requirements.no_gnnflow.txt
+requirements.pip.txt
+src/dgnn/
+src/gnnflow/
