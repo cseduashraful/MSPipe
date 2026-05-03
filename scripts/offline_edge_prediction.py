@@ -169,12 +169,14 @@ def evaluate(dataloader, sampler, model, criterion, cache, device, nodes=None, n
                 # NB: no need to do backward here
                 # use one function
                 if args.distributed:
+                    target_edge_feats = cache.target_edge_features.get()
                     model.module.memory.update_mem_mail(
-                        **model.module.last_updated, edge_feats=cache.target_edge_features,
+                        **model.module.last_updated, edge_feats=target_edge_feats,
                         neg_sample_ratio=num_neg, block=block)
                 else:
+                    target_edge_feats = cache.target_edge_features.get()
                     model.memory.update_mem_mail(
-                        **model.last_updated, edge_feats=cache.target_edge_features,
+                        **model.last_updated, edge_feats=target_edge_feats,
                         neg_sample_ratio=num_neg, block=block)
 
             total_loss += criterion(pred_pos, torch.ones_like(pred_pos))
@@ -444,8 +446,17 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
     logging.info('Start training...')
 
     most_similar = None
-    most_similar = load_most_similar('/home/gmsheng/repos/TGNN-Staleness/{}_most_similar.npy'.format(args.data))
-    most_similar = most_similar[:, 1:11]
+    most_similar_path = os.path.join(
+        get_project_root_dir(), "data", args.data, "{}_most_similar.npy".format(args.data)
+    )
+    if os.path.exists(most_similar_path):
+        most_similar = load_most_similar(most_similar_path)
+        most_similar = most_similar[:, 1:11]
+    else:
+        logging.warning(
+            "most_similar file not found at %s; continuing without it.",
+            most_similar_path,
+        )
 
     deltas = torch.tensor([])
     avg_cos_list = []
@@ -500,7 +511,7 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
                 b = mfgs[0][0]
                 if args.distributed:
                     memory_fetch_start_time = time.time()
-                    model.module.memory.prepare_input(b, most_similar, ind_result)
+                    model.module.memory.prepare_input(b, most_similar)
                     total_memory_fetch_time += time.time() - memory_fetch_start_time
 
                     memory_update_start_time = time.time()
@@ -508,7 +519,7 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
                     total_memory_update_time += time.time() - memory_update_start_time
                 else:
                     memory_fetch_start_time = time.time()
-                    model.memory.prepare_input(b, most_similar, ind_result)
+                    model.memory.prepare_input(b, most_similar)
                     total_memory_fetch_time += time.time() - memory_fetch_start_time
 
                     memory_update_start_time = time.time()
@@ -521,12 +532,14 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
                     # use one function
                     memory_write_back_start_time = time.time()
                     if args.distributed:
+                        target_edge_feats = cache.target_edge_features.get()
                         model.module.memory.update_mem_mail(
-                            **model.module.last_updated, edge_feats=cache.target_edge_features,
+                            **model.module.last_updated, edge_feats=target_edge_feats,
                             neg_sample_ratio=1, block=block)
                     else:
+                        target_edge_feats = cache.target_edge_features.get()
                         model.memory.update_mem_mail(
-                            **model.last_updated, edge_feats=cache.target_edge_features,
+                            **model.last_updated, edge_feats=target_edge_feats,
                             neg_sample_ratio=1, block=block)
                     total_memory_write_back_time += time.time() - memory_write_back_start_time
             

@@ -276,9 +276,13 @@ def load_feat(dataset: str, data_dir: Optional[str] = None,
     dataset_path = os.path.join(data_dir, dataset)
     node_feat_path = os.path.join(dataset_path, 'node_features.npy')
     edge_feat_path = os.path.join(dataset_path, 'edge_features.npy')
+    node_feat_pt_path = os.path.join(dataset_path, 'node_features.pt')
+    edge_feat_pt_path = os.path.join(dataset_path, 'edge_features.pt')
 
-    if not os.path.exists(node_feat_path) and \
-            not os.path.exists(edge_feat_path):
+    has_node_feat = os.path.exists(node_feat_path) or os.path.exists(node_feat_pt_path)
+    has_edge_feat = os.path.exists(edge_feat_path) or os.path.exists(edge_feat_pt_path)
+
+    if not has_node_feat and not has_edge_feat:
         raise ValueError("Both {} and {} do not exist".format(
             node_feat_path, edge_feat_path))
 
@@ -287,17 +291,27 @@ def load_feat(dataset: str, data_dir: Optional[str] = None,
     node_feats = None
     edge_feats = None
     if not shared_memory or (shared_memory and local_rank == 0):
-        if os.path.exists(node_feat_path) and load_node:
-            node_feats = np.load(
-                node_feat_path, mmap_mode=mmap_mode, allow_pickle=False)
-            if not memmap:
-                node_feats = torch.from_numpy(node_feats)
+        if load_node:
+            if os.path.exists(node_feat_path):
+                node_feats = np.load(
+                    node_feat_path, mmap_mode=mmap_mode, allow_pickle=False)
+                if not memmap:
+                    node_feats = torch.from_numpy(node_feats)
+            elif os.path.exists(node_feat_pt_path):
+                node_feats = torch.load(node_feat_pt_path, map_location='cpu')
+                if not isinstance(node_feats, torch.Tensor):
+                    node_feats = torch.as_tensor(node_feats)
 
-        if os.path.exists(edge_feat_path) and load_edge:
-            edge_feats = np.load(
-                edge_feat_path, mmap_mode=mmap_mode, allow_pickle=False)
-            if not memmap:
-                edge_feats = torch.from_numpy(edge_feats)
+        if load_edge:
+            if os.path.exists(edge_feat_path):
+                edge_feats = np.load(
+                    edge_feat_path, mmap_mode=mmap_mode, allow_pickle=False)
+                if not memmap:
+                    edge_feats = torch.from_numpy(edge_feats)
+            elif os.path.exists(edge_feat_pt_path):
+                edge_feats = torch.load(edge_feat_pt_path, map_location='cpu')
+                if not isinstance(edge_feats, torch.Tensor):
+                    edge_feats = torch.as_tensor(edge_feats)
 
     if shared_memory:
         node_feats_shm, edge_feats_shm = None, None

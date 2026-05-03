@@ -7,8 +7,13 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.distributed
-from torch._six import string_classes
 from torch.utils.data import BatchSampler, Dataset, Sampler
+
+try:
+    from torch._six import string_classes
+except ImportError:
+    # torch._six was removed in newer PyTorch versions.
+    string_classes = (str, bytes)
 
 from gnnflow.utils import DstRandEdgeSampler, RandEdgeSampler, local_rank
 

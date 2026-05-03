@@ -21,11 +21,11 @@ endif()
 message(STATUS "CMAKE_CUDA_ARCHITECTURES: ${CMAKE_CUDA_ARCHITECTURES}")
 
 # 3rd party
-find_package(PythonLibs REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
 add_subdirectory(third_party/pybind11)
 
 
-include_directories(${PYTHON_INCLUDE_DIRS})
+include_directories(${Python3_INCLUDE_DIRS})
 include_directories(${PROJECT_SOURCE_DIR}/gnnflow/csrc)
 include_directories(/usr/local/cuda/include)
 include_directories(third_party/pybind11/include)

@@ -101,6 +101,72 @@ cd ..
 - `dgnn` editable install can fail (`No such file or directory: 'build'`) and is not required for running TGN in MSPipe.
 - If you need a different GPU arch, set `CUDAARCHS` accordingly (e.g. `80`, `86`).
 
+## Unity known-good setup (May 2026)
+
+This is the exact configuration that was validated on Unity and avoids the CUDA arch detection and DGL compatibility issues.
+
+### 1) Environment and modules
+
+```sh
+conda create -n mspipe128 python=3.10 -y
+conda activate mspipe128
+
+module purge
+module load cuda/12.8
+module load cudnn/8.9.7.29-12-cuda12.8
+```
+
+### 2) PyTorch + DGL + required Python packages
+
+```sh
+# PyTorch stack
+pip install torch==2.3.1 torchvision==0.18.1 torchaudio==2.3.1 --index-url https://download.pytorch.org/whl/cu121
+
+# DGL built for torch 2.3 + cu121
+pip install dgl==2.2.1 -f https://data.dgl.ai/wheels/torch-2.3/cu121/repo.html
+
+# Required by DGL graphbolt import path used in this setup
+pip install torchdata==0.7.1 pydantic
+```
+
+### 3) Install remaining Python dependencies
+
+```sh
+grep -Ev '(dynamic-graph-neural-network|#egg=dgnn|^dgl==|^torch==|^torchvision==|^torchaudio==|^torch-cluster==|^torch-geometric==|^torch-scatter==|^torch-sparse==|^torch-spline-conv==|^mkl-fft==|^mkl-service==)' requirements.no_gnnflow.txt > /tmp/mspipe_req_unity.txt
+pip install -r /tmp/mspipe_req_unity.txt --no-deps
+```
+
+### 4) Build MSPipe extension (important arch workaround)
+
+```sh
+git submodule update --init --recursive
+rm -rf build gnnflow.egg-info
+
+export TORCH_CUDA_ARCH_LIST="7.5"
+export CMAKE_CUDA_ARCHITECTURES="75"
+export CUDAARCHS=75
+
+python setup.py install
+```
+
+### 5) Build TGL extension
+
+```sh
+cd tgl
+python setup_tgl.py build_ext --inplace
+cd ..
+```
+
+### 6) Prepare data and run
+
+```sh
+cd scripts
+./download_data.sh
+./run_offline.sh TGN REDDIT 4
+```
+
+If your GPU architecture is not `7.5`, replace `7.5/75` above (for example `8.0`, `8.6`).
+
 ## Prepare data
 
 ```sh
