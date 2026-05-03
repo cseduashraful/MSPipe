@@ -1,10 +1,14 @@
 import argparse
+import contextlib
+import json
 import logging
 import math
 import os
 import random
+import statistics
 import threading
 import time
+from typing import Any, Dict, List, Optional
 
 import GPUtil
 import numpy as np
@@ -16,6 +20,19 @@ import torch.utils.data
 from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import BatchSampler, SequentialSampler
 from tqdm import tqdm
+try:
+    from torch.profiler import (ProfilerActivity, profile as torch_profile,
+                                record_function,
+                                schedule as profiler_schedule,
+                                tensorboard_trace_handler)
+except ImportError:
+    ProfilerActivity = None
+    torch_profile = None
+    profiler_schedule = None
+    tensorboard_trace_handler = None
+
+    def record_function(_name):
+        return contextlib.nullcontext()
 
 import gnnflow.cache as caches
 from gnnflow.config import get_default_config
@@ -65,8 +82,51 @@ parser.add_argument("--node-cache-ratio", type=float, default=0,
                     help="cache ratio for node feature cache")
 parser.add_argument("--snapshot-time-window", type=float, default=0,
                     help="time window for sampling")
+parser.add_argument("--batch-size", type=int, default=None,
+                    help="override the model default batch size")
+parser.add_argument("--profile", action="store_true",
+                    help="enable torch profiler during training")
+parser.add_argument("--profile-only", action="store_true",
+                    help="run only enough training steps to collect profiling data")
+parser.add_argument("--profile-dir", type=str, default=None,
+                    help="directory for profiler traces and summaries")
+parser.add_argument("--profile-wait", type=int, default=1,
+                    help="number of initial steps to skip before profiler warmup")
+parser.add_argument("--profile-warmup", type=int, default=1,
+                    help="number of profiler warmup steps")
+parser.add_argument("--profile-active", type=int, default=6,
+                    help="number of active profiler steps per cycle")
+parser.add_argument("--profile-repeat", type=int, default=1,
+                    help="number of profiler schedule cycles to run")
+parser.add_argument("--profile-row-limit", type=int, default=50,
+                    help="row limit for profiler summary tables")
+parser.add_argument("--profile-gpu-sample-interval", type=float, default=0.2,
+                    help="seconds between GPU utilization samples during profiling")
+parser.add_argument("--profile-with-stack", action="store_true",
+                    help="record stack traces in torch profiler output")
+parser.add_argument("--profile-with-flops", action="store_true",
+                    help="record FLOPs estimates in torch profiler output")
+parser.add_argument("--profile-export-memory-timeline", action="store_true",
+                    help="export a memory timeline if supported by the installed torch profiler")
+parser.add_argument("--profile-record-shapes", dest="profile_record_shapes",
+                    action="store_true",
+                    help="record operator input shapes in torch profiler output")
+parser.add_argument("--no-profile-record-shapes", dest="profile_record_shapes",
+                    action="store_false",
+                    help="disable operator shape recording in torch profiler output")
+parser.set_defaults(profile_record_shapes=True)
 
 args = parser.parse_args()
+
+if args.profile_only:
+    args.profile = True
+
+if args.profile:
+    if torch_profile is None:
+        raise RuntimeError("torch.profiler is not available in the current torch installation")
+    if args.profile_wait < 0 or args.profile_warmup < 0 or \
+            args.profile_active <= 0 or args.profile_repeat <= 0:
+        raise ValueError("Invalid profiler schedule values")
 
 logging.basicConfig(level=logging.DEBUG)
 logging.info(args)
@@ -99,6 +159,380 @@ def gpu_load():
         avg_load = sum([gpu.load for gpu in gpus]) / len(gpus)
         logging.info("GPU load: {:.2f}%".format(avg_load * 100))
         time.sleep(1)
+
+
+def percentile(values: List[float], value: float) -> Optional[float]:
+    if len(values) == 0:
+        return None
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return ordered[0]
+    position = (len(ordered) - 1) * value
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    weight = position - lower
+    return ordered[lower] * (1 - weight) + ordered[upper] * weight
+
+
+def get_max_rss_bytes() -> Optional[int]:
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    system_name = os.uname().sysname.lower() if hasattr(os, "uname") else ""
+    if system_name == "darwin":
+        return int(usage)
+    return int(usage) * 1024
+
+
+def sanitize_run_component(value: Any) -> str:
+    return ''.join(
+        character if character.isalnum() or character in ('-', '_', '.')
+        else '-'
+        for character in str(value))
+
+
+def maybe_synchronize(device: torch.device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+class GpuStatsMonitor(threading.Thread):
+    def __init__(self, cuda_device_index: int, sample_interval: float):
+        super().__init__(daemon=True)
+        self._sample_interval = sample_interval
+        self._stop_event = threading.Event()
+        self._physical_gpu_index = cuda_device_index
+        self.samples: List[Dict[str, float]] = []
+
+    def run(self):
+        while not self._stop_event.is_set():
+            try:
+                gpu = next(
+                    (gpu for gpu in GPUtil.getGPUs()
+                     if gpu.id == self._physical_gpu_index),
+                    None)
+                if gpu is not None:
+                    self.samples.append({
+                        "timestamp": time.time(),
+                        "load_pct": float(gpu.load) * 100.0,
+                        "memory_util_pct": float(gpu.memoryUtil) * 100.0,
+                        "memory_used_mb": float(gpu.memoryUsed),
+                    })
+            except Exception:
+                pass
+            self._stop_event.wait(self._sample_interval)
+
+    def stop(self):
+        self._stop_event.set()
+
+    def summarize(self) -> Dict[str, Optional[float]]:
+        if len(self.samples) == 0:
+            return {"sample_count": 0, "avg_load_pct": None, "avg_memory_util_pct": None}
+        load_values = [sample["load_pct"] for sample in self.samples]
+        memory_util_values = [sample["memory_util_pct"] for sample in self.samples]
+        memory_used_values = [sample["memory_used_mb"] for sample in self.samples]
+        return {
+            "sample_count": len(self.samples),
+            "avg_load_pct": statistics.mean(load_values),
+            "max_load_pct": max(load_values),
+            "avg_memory_util_pct": statistics.mean(memory_util_values),
+            "max_memory_util_pct": max(memory_util_values),
+            "avg_memory_used_mb": statistics.mean(memory_used_values),
+            "max_memory_used_mb": max(memory_used_values),
+        }
+
+
+class TrainingProfiler:
+    def __init__(self, args, device: torch.device, batch_size: int,
+                 setup_metrics: Dict[str, float]):
+        self.args = args
+        self.device = device
+        self.batch_size = batch_size
+        self.setup_metrics = setup_metrics
+        self.enabled = args.profile
+        self.finished = False
+        self.started = False
+        self.total_steps_seen = 0
+        self.step_records: List[Dict[str, Any]] = []
+        self.profiler = None
+        self.gpu_monitor = None
+
+        if args.profile_dir is None:
+            base_profile_dir = os.path.join(get_project_root_dir(), "profiles")
+        else:
+            base_profile_dir = os.path.abspath(args.profile_dir)
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        run_name = "{}_{}_{}_bs{}_ranks{}_{}".format(
+            sanitize_run_component(args.model),
+            sanitize_run_component(args.data),
+            sanitize_run_component(args.cache or "nocache"),
+            batch_size, args.world_size, timestamp)
+        self.output_dir = os.path.join(base_profile_dir, run_name)
+        self.rank_dir = os.path.join(self.output_dir, "rank{}".format(args.rank))
+        self.trace_dir = os.path.join(self.rank_dir, "traces")
+        self.summary_path = os.path.join(self.rank_dir, "summary.json")
+        self.aggregate_summary_path = os.path.join(self.output_dir, "summary_all_ranks.json")
+
+        cycle_length = args.profile_wait + args.profile_warmup + args.profile_active
+        self.total_profile_steps = cycle_length * args.profile_repeat if self.enabled else 0
+        if self.enabled:
+            os.makedirs(self.trace_dir, exist_ok=True)
+
+    def _phase_for_step(self, step_index: int) -> str:
+        cycle_length = self.args.profile_wait + self.args.profile_warmup + self.args.profile_active
+        if cycle_length <= 0 or step_index >= self.total_profile_steps:
+            return "complete"
+        offset = step_index % cycle_length
+        if offset < self.args.profile_wait:
+            return "wait"
+        if offset < self.args.profile_wait + self.args.profile_warmup:
+            return "warmup"
+        return "active"
+
+    def start(self):
+        if not self.enabled or self.started:
+            return
+        activities = [ProfilerActivity.CPU]
+        if self.device.type == "cuda":
+            activities.append(ProfilerActivity.CUDA)
+            torch.cuda.reset_peak_memory_stats(self.device)
+            self.gpu_monitor = GpuStatsMonitor(
+                self.device.index if self.device.index is not None else 0,
+                self.args.profile_gpu_sample_interval)
+            self.gpu_monitor.start()
+        self.profiler = torch_profile(
+            activities=activities,
+            schedule=profiler_schedule(
+                wait=self.args.profile_wait,
+                warmup=self.args.profile_warmup,
+                active=self.args.profile_active,
+                repeat=self.args.profile_repeat),
+            on_trace_ready=tensorboard_trace_handler(
+                self.trace_dir, worker_name="rank{}".format(self.args.rank)),
+            record_shapes=self.args.profile_record_shapes,
+            profile_memory=True,
+            with_stack=self.args.profile_with_stack,
+            with_flops=self.args.profile_with_flops)
+        self.profiler.start()
+        self.started = True
+
+    def begin_step(self, num_samples: int) -> Optional[Dict[str, Any]]:
+        if not self.enabled or self.finished:
+            return None
+        maybe_synchronize(self.device)
+        state = {"step_index": self.total_steps_seen,
+                 "phase": self._phase_for_step(self.total_steps_seen),
+                 "started_at": time.perf_counter(),
+                 "num_samples": num_samples}
+        return state
+
+    def end_step(self, state: Optional[Dict[str, Any]], stage_durations: Dict[str, float]):
+        if not self.enabled or self.finished or state is None:
+            return
+        maybe_synchronize(self.device)
+        wall_time = time.perf_counter() - state["started_at"]
+        step_record: Dict[str, Any] = {
+            "step_index": int(state["step_index"]),
+            "phase": state["phase"],
+            "num_samples": int(state["num_samples"]),
+            "wall_time_sec": float(wall_time),
+            "throughput_samples_per_sec": float(state["num_samples"]) / wall_time if wall_time > 0 else None,
+            "cpu_max_rss_bytes": get_max_rss_bytes(),
+        }
+        for stage_name, duration in stage_durations.items():
+            step_record["{}_sec".format(stage_name)] = float(duration)
+        self.step_records.append(step_record)
+        self.profiler.step()
+        self.total_steps_seen += 1
+        if self.total_steps_seen >= self.total_profile_steps:
+            self.finish()
+
+    def is_complete(self) -> bool:
+        return self.finished
+
+    @staticmethod
+    def _summarize_values(values: List[float]) -> Dict[str, Optional[float]]:
+        numeric_values = [float(value) for value in values if value is not None]
+        if len(numeric_values) == 0:
+            return {
+                "count": 0,
+                "avg": None,
+                "median": None,
+                "min": None,
+                "max": None,
+                "p95": None,
+            }
+        return {
+            "count": len(numeric_values),
+            "avg": statistics.mean(numeric_values),
+            "median": statistics.median(numeric_values),
+            "min": min(numeric_values),
+            "max": max(numeric_values),
+            "p95": percentile(numeric_values, 0.95),
+        }
+
+    @staticmethod
+    def _extract_summary_value(summary: Dict[str, Any], path: List[str]):
+        current: Any = summary
+        for key in path:
+            if not isinstance(current, dict) or key not in current:
+                return None
+            current = current[key]
+        return current
+
+    @classmethod
+    def _aggregate_metric(cls, summaries: List[Dict[str, Any]],
+                          path: List[str]) -> Dict[str, Optional[float]]:
+        values = [cls._extract_summary_value(summary, path) for summary in summaries]
+        values = [float(value) for value in values if value is not None]
+        if len(values) == 0:
+            return {"avg": None, "min": None, "max": None}
+        return {
+            "avg": statistics.mean(values),
+            "min": min(values),
+            "max": max(values),
+        }
+
+    def _build_summary(self) -> Dict[str, Any]:
+        profiled_steps = [step for step in self.step_records if step.get("phase") == "active"]
+        if len(profiled_steps) == 0:
+            profiled_steps = self.step_records
+
+        stage_names = [
+            "sampling",
+            "feature_fetch",
+            "memory_fetch",
+            "memory_update",
+            "memory_write_back",
+            "model_forward",
+            "loss_backward_optimizer",
+        ]
+
+        step_summary = self._summarize_values([step["wall_time_sec"] for step in profiled_steps])
+        throughput_summary = self._summarize_values([
+            step.get("throughput_samples_per_sec") for step in profiled_steps
+            if step.get("throughput_samples_per_sec") is not None
+        ])
+        stage_summaries = {
+            stage_name: self._summarize_values([
+                step.get("{}_sec".format(stage_name)) for step in profiled_steps
+                if step.get("{}_sec".format(stage_name)) is not None
+            ])
+            for stage_name in stage_names
+        }
+
+        summary: Dict[str, Any] = {
+            "model": self.args.model,
+            "dataset": self.args.data,
+            "cache": self.args.cache,
+            "edge_cache_ratio": self.args.edge_cache_ratio,
+            "node_cache_ratio": self.args.node_cache_ratio,
+            "snapshot_time_window": self.args.snapshot_time_window,
+            "ingestion_batch_size": self.args.ingestion_batch_size,
+            "rank": self.args.rank,
+            "world_size": self.args.world_size,
+            "device": str(self.device),
+            "batch_size": self.batch_size,
+            "profile_only": self.args.profile_only,
+            "setup_metrics_sec": self.setup_metrics,
+            "steps_seen": self.total_steps_seen,
+            "profiled_steps": len(profiled_steps),
+            "step_time_sec": step_summary,
+            "throughput_samples_per_sec": throughput_summary,
+            "stage_time_sec": stage_summaries,
+            "cpu_memory": {
+                "max_rss_bytes": max(
+                    [step.get("cpu_max_rss_bytes") for step in profiled_steps
+                     if step.get("cpu_max_rss_bytes") is not None],
+                    default=None
+                )
+            },
+            "step_records": self.step_records,
+            "gpu_monitor": self.gpu_monitor.summarize() if self.gpu_monitor is not None else {},
+        }
+
+        if self.device.type == "cuda":
+            free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
+            summary["cuda_memory"] = {
+                "device_name": torch.cuda.get_device_name(self.device),
+                "peak_allocated_bytes": int(torch.cuda.max_memory_allocated(self.device)),
+                "peak_reserved_bytes": int(torch.cuda.max_memory_reserved(self.device)),
+                "free_bytes_after_profile": int(free_bytes),
+                "total_device_bytes": int(total_bytes),
+            }
+        else:
+            summary["cuda_memory"] = {}
+
+        return summary
+
+    def finish(self):
+        if not self.enabled or self.finished:
+            return
+        self.finished = True
+        if self.profiler is not None:
+            self.profiler.stop()
+        if self.gpu_monitor is not None:
+            self.gpu_monitor.stop()
+            self.gpu_monitor.join(timeout=2.0)
+
+        summary = self._build_summary()
+        os.makedirs(self.rank_dir, exist_ok=True)
+        with open(self.summary_path, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2, sort_keys=True)
+        if self.args.distributed:
+            summaries: List[Optional[Dict[str, Any]]] = [None] * self.args.world_size
+            torch.distributed.all_gather_object(summaries, summary)
+            if self.args.rank == 0:
+                rank_summaries = [item for item in summaries if item is not None]
+                stage_time_summary = {}
+                for stage_name in (
+                        "sampling", "feature_fetch", "memory_fetch",
+                        "memory_update", "memory_write_back",
+                        "model_forward", "loss_backward_optimizer"):
+                    stage_time_summary[stage_name] = self._aggregate_metric(
+                        rank_summaries, ["stage_time_sec", stage_name, "avg"])
+                setup_time_summary = {}
+                for setup_name in (
+                        "dataset_load_sec", "graph_build_sec", "graph_ingestion_sec",
+                        "feature_load_sec", "model_init_sec", "cache_init_sec"):
+                    setup_time_summary[setup_name] = self._aggregate_metric(
+                        rank_summaries, ["setup_metrics_sec", setup_name])
+                aggregate_summary = {
+                    "model": self.args.model,
+                    "dataset": self.args.data,
+                    "cache": self.args.cache,
+                    "edge_cache_ratio": self.args.edge_cache_ratio,
+                    "node_cache_ratio": self.args.node_cache_ratio,
+                    "snapshot_time_window": self.args.snapshot_time_window,
+                    "ingestion_batch_size": self.args.ingestion_batch_size,
+                    "batch_size": self.batch_size,
+                    "world_size": self.args.world_size,
+                    "output_dir": self.output_dir,
+                    "setup_metrics_sec": setup_time_summary,
+                    "step_time_sec": self._aggregate_metric(
+                        rank_summaries, ["step_time_sec", "avg"]),
+                    "stage_time_sec": stage_time_summary,
+                    "throughput_samples_per_sec": self._aggregate_metric(
+                        rank_summaries, ["throughput_samples_per_sec", "avg"]),
+                    "peak_allocated_bytes": self._aggregate_metric(
+                        rank_summaries, ["cuda_memory", "peak_allocated_bytes"]),
+                    "peak_reserved_bytes": self._aggregate_metric(
+                        rank_summaries, ["cuda_memory", "peak_reserved_bytes"]),
+                    "gpu_load_pct": self._aggregate_metric(
+                        rank_summaries, ["gpu_monitor", "avg_load_pct"]),
+                    "gpu_memory_util_pct": self._aggregate_metric(
+                        rank_summaries, ["gpu_monitor", "avg_memory_util_pct"]),
+                    "gpu_memory_used_mb": self._aggregate_metric(
+                        rank_summaries, ["gpu_monitor", "avg_memory_used_mb"]),
+                    "ranks": rank_summaries,
+                }
+                with open(self.aggregate_summary_path, "w", encoding="utf-8") as handle:
+                    json.dump(aggregate_summary, handle, indent=2, sort_keys=True)
 
 def neg_sample(target_nodes, ts, nodes):
     batch_size = len(target_nodes) // 3
@@ -224,7 +658,18 @@ def main():
         # graph is stored in shared memory
         data_config["mem_resource_type"] = "shared"
 
+    setup_metrics = {
+        "dataset_load_sec": 0.0,
+        "graph_build_sec": 0.0,
+        "graph_ingestion_sec": 0.0,
+        "feature_load_sec": 0.0,
+        "model_init_sec": 0.0,
+        "cache_init_sec": 0.0,
+    }
+
+    dataset_load_start = time.perf_counter()
     train_data, val_data, test_data, full_data = load_dataset(args.data)
+    setup_metrics["dataset_load_sec"] = time.perf_counter() - dataset_load_start
     train_num_nodes = len(np.unique(np.concatenate(
         (train_data['src'], train_data['dst']))))
     full_num_nodes = len(np.unique(np.concatenate(
@@ -254,7 +699,7 @@ def main():
     val_ds = EdgePredictionDataset(val_data, val_rand_sampler)
     test_ds = EdgePredictionDataset(test_data, test_rand_sampler)
 
-    batch_size = model_config['batch_size']
+    batch_size = args.batch_size if args.batch_size is not None else model_config['batch_size']
     # NB: learning rate is scaled by the number of workers
     args.lr = args.lr * math.sqrt(args.world_size)
     logging.info("batch size: {}, lr: {}".format(batch_size, args.lr))
@@ -294,12 +739,15 @@ def main():
         test_ds, sampler=test_sampler,
         collate_fn=default_collate_ndarray, num_workers=args.num_workers)
 
+    graph_build_start = time.perf_counter()
     dgraph = build_dynamic_graph(
         **data_config, device=args.local_rank)
+    setup_metrics["graph_build_sec"] = time.perf_counter() - graph_build_start
 
     if args.distributed:
         torch.distributed.barrier()
     # insert in batch
+    graph_ingestion_start = time.perf_counter()
     for i in tqdm(range(0, len(full_data), args.ingestion_batch_size)):
         batch = full_data[i:i + args.ingestion_batch_size]
         src_nodes = batch["src"].values.astype(np.int64)
@@ -310,13 +758,16 @@ def main():
                          eids, add_reverse=False)
         if args.distributed:
             torch.distributed.barrier()
+    setup_metrics["graph_ingestion_sec"] = time.perf_counter() - graph_ingestion_start
 
     num_nodes = dgraph.max_vertex_id() + 1
     num_edges = dgraph.num_edges()
     # put the features in shared memory when using distributed training
+    feature_load_start = time.perf_counter()
     node_feats, edge_feats = load_feat(
         args.data, shared_memory=args.distributed,
         local_rank=args.local_rank, local_world_size=args.local_world_size)
+    setup_metrics["feature_load_sec"] = time.perf_counter() - feature_load_start
 
     dim_node = 0 if node_feats is None else node_feats.shape[1]
     dim_edge = 0 if edge_feats is None else edge_feats.shape[1]
@@ -324,6 +775,7 @@ def main():
     device = torch.device('cuda:{}'.format(args.local_rank))
     logging.debug("device: {}".format(device))
 
+    model_init_start = time.perf_counter()
     if args.model == "GRAPHSAGE":
         model = SAGE(dim_node, model_config['dim_embed'])
     elif args.model == 'GAT':
@@ -339,6 +791,7 @@ def main():
         model = DGNN(dim_node, dim_edge, **model_config, num_nodes=num_nodes,
                      memory_device=device, memory_shared=args.distributed)
     model.to(device)
+    setup_metrics["model_init_sec"] = time.perf_counter() - model_init_start
 
     if type(model).__name__ == 'JODIE':
         sampler = None
@@ -378,11 +831,13 @@ def main():
     #     model.memory.set_pinned(pinned_node_memory_buffs, pinned_node_memory_ts_buffs, pinned_mailbox_buffs, pinned_mailbox_ts_buffs)
 
     # only gnnlab static need to pass param
+    cache_init_start = time.perf_counter()
     if args.cache == 'GNNLabStaticCache':
         cache.init_cache(sampler=sampler, train_df=train_data,
                          pre_sampling_rounds=2)
     else:
         cache.init_cache()
+    setup_metrics["cache_init_sec"] = time.perf_counter() - cache_init_start
 
     logging.info("cache mem size: {:.2f} MB".format(
         cache.get_mem_size() / 1000 / 1000))
@@ -390,8 +845,15 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     criterion = torch.nn.BCEWithLogitsLoss()
 
+    runtime_profiler = TrainingProfiler(args, device, batch_size, setup_metrics)
     best_e = train(train_loader, val_loader, sampler,
-                   model, optimizer, criterion, cache, device, test_loader)
+                   model, optimizer, criterion, cache, device, test_loader,
+                   runtime_profiler)
+
+    if args.profile_only:
+        if args.rank == 0:
+            logging.info("Profile-only run finished. Skipping checkpoint load and test evaluation.")
+        return
 
     logging.info('Loading model at epoch {}...'.format(best_e))
     ckpt = torch.load(checkpoint_path)
@@ -426,7 +888,7 @@ def main():
 
 
 def train(train_loader, val_loader, sampler, model, optimizer, criterion,
-          cache, device, test_loader):
+          cache, device, test_loader, runtime_profiler: TrainingProfiler):
     global training
     best_ap = 0
     best_e = 0
@@ -444,6 +906,9 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
     #     gpu_load_thread.start()
 
     logging.info('Start training...')
+    if args.distributed:
+        torch.distributed.barrier()
+    runtime_profiler.start()
 
     most_similar = None
     most_similar_path = os.path.join(
@@ -484,47 +949,75 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
 
         epoch_time_start = time.time()
         for i, (target_nodes, ts, eid) in enumerate(train_loader):
+            step_state = runtime_profiler.begin_step(len(target_nodes))
+            stage_durations = {
+                "sampling": 0.0,
+                "feature_fetch": 0.0,
+                "memory_fetch": 0.0,
+                "memory_update": 0.0,
+                "memory_write_back": 0.0,
+                "model_forward": 0.0,
+                "loss_backward_optimizer": 0.0,
+            }
             # Sample
             sample_start_time = time.time()
-            if sampler is not None:
-                model_name = type(model.module).__name__ if args.distributed else type(model).__name__
-                if model_name == 'APAN':
-                    mfgs = node_to_dgl_blocks(target_nodes, ts)
-                    target_pos = len(target_nodes) * 2 // 3
-                    block = sampler.sample(
-                        target_nodes[:target_pos], ts[:target_pos], reverse=True)[0][0]
+            with record_function("sampling"):
+                if sampler is not None:
+                    model_name = type(model.module).__name__ if args.distributed else type(model).__name__
+                    if model_name == 'APAN':
+                        mfgs = node_to_dgl_blocks(target_nodes, ts)
+                        target_pos = len(target_nodes) * 2 // 3
+                        block = sampler.sample(
+                            target_nodes[:target_pos], ts[:target_pos], reverse=True)[0][0]
+                    else:
+                        mfgs = sampler.sample(target_nodes, ts)
+                        block = None
                 else:
-                    mfgs = sampler.sample(target_nodes, ts)
+                    mfgs = node_to_dgl_blocks(target_nodes, ts)
                     block = None
-            else:
-                mfgs = node_to_dgl_blocks(target_nodes, ts)
-                block = None
-            total_sampling_time += time.time() - sample_start_time
+            sampling_duration = time.time() - sample_start_time
+            total_sampling_time += sampling_duration
+            stage_durations["sampling"] = sampling_duration
             feature_start_time = time.time()
             # Feature
             mfgs_to_cuda(mfgs, device)
-            mfgs = cache.fetch_feature(
-                mfgs, eid)
-            total_feature_fetch_time += time.time() - feature_start_time
+            with record_function("feature_fetch"):
+                mfgs = cache.fetch_feature(
+                    mfgs, eid)
+            feature_duration = time.time() - feature_start_time
+            total_feature_fetch_time += feature_duration
+            stage_durations["feature_fetch"] = feature_duration
 
             if args.use_memory:
                 b = mfgs[0][0]
                 if args.distributed:
                     memory_fetch_start_time = time.time()
-                    model.module.memory.prepare_input(b, most_similar)
-                    total_memory_fetch_time += time.time() - memory_fetch_start_time
+                    with record_function("memory_fetch"):
+                        model.module.memory.prepare_input(b, most_similar)
+                    memory_fetch_duration = time.time() - memory_fetch_start_time
+                    total_memory_fetch_time += memory_fetch_duration
+                    stage_durations["memory_fetch"] = memory_fetch_duration
 
                     memory_update_start_time = time.time()
-                    model.module.last_updated = model.module.memory_updater(b)
-                    total_memory_update_time += time.time() - memory_update_start_time
+                    with record_function("memory_update"):
+                        model.module.last_updated = model.module.memory_updater(b)
+                    memory_update_duration = time.time() - memory_update_start_time
+                    total_memory_update_time += memory_update_duration
+                    stage_durations["memory_update"] = memory_update_duration
                 else:
                     memory_fetch_start_time = time.time()
-                    model.memory.prepare_input(b, most_similar)
-                    total_memory_fetch_time += time.time() - memory_fetch_start_time
+                    with record_function("memory_fetch"):
+                        model.memory.prepare_input(b, most_similar)
+                    memory_fetch_duration = time.time() - memory_fetch_start_time
+                    total_memory_fetch_time += memory_fetch_duration
+                    stage_durations["memory_fetch"] = memory_fetch_duration
 
                     memory_update_start_time = time.time()
-                    model.last_updated = model.memory_updater(b)
-                    total_memory_update_time += time.time() - memory_update_start_time
+                    with record_function("memory_update"):
+                        model.last_updated = model.memory_updater(b)
+                    memory_update_duration = time.time() - memory_update_start_time
+                    total_memory_update_time += memory_update_duration
+                    stage_durations["memory_update"] = memory_update_duration
 
             if args.use_memory:
                 # NB: no need to do backward here
@@ -533,15 +1026,19 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
                     memory_write_back_start_time = time.time()
                     if args.distributed:
                         target_edge_feats = cache.target_edge_features.get()
-                        model.module.memory.update_mem_mail(
-                            **model.module.last_updated, edge_feats=target_edge_feats,
-                            neg_sample_ratio=1, block=block)
+                        with record_function("memory_write_back"):
+                            model.module.memory.update_mem_mail(
+                                **model.module.last_updated, edge_feats=target_edge_feats,
+                                neg_sample_ratio=1, block=block)
                     else:
                         target_edge_feats = cache.target_edge_features.get()
-                        model.memory.update_mem_mail(
-                            **model.last_updated, edge_feats=target_edge_feats,
-                            neg_sample_ratio=1, block=block)
-                    total_memory_write_back_time += time.time() - memory_write_back_start_time
+                        with record_function("memory_write_back"):
+                            model.memory.update_mem_mail(
+                                **model.last_updated, edge_feats=target_edge_feats,
+                                neg_sample_ratio=1, block=block)
+                    memory_write_back_duration = time.time() - memory_write_back_start_time
+                    total_memory_write_back_time += memory_write_back_duration
+                    stage_durations["memory_write_back"] = memory_write_back_duration
             
             # b = mfgs[0][0]
             # delta_ts = (b.srcdata['ts'] - b.srcdata['mem_ts'])[:b.num_dst_nodes()]
@@ -549,18 +1046,32 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
             # Train
             model_train_start_time = time.time()
             optimizer.zero_grad()
-            pred_pos, pred_neg = model(mfgs)
+            with record_function("model_forward"):
+                pred_pos, pred_neg = model(mfgs)
+            model_forward_duration = time.time() - model_train_start_time
+            total_model_train_time += model_forward_duration
+            stage_durations["model_forward"] = model_forward_duration
 
-            loss = criterion(pred_pos, torch.ones_like(pred_pos))
-            loss += criterion(pred_neg, torch.zeros_like(pred_neg))
-            total_loss += float(loss) * len(target_nodes)
-            loss.backward()
-            optimizer.step()
-            total_model_train_time += time.time() - model_train_start_time
+            model_train_start_time = time.time()
+            with record_function("loss_backward_optimizer"):
+                loss = criterion(pred_pos, torch.ones_like(pred_pos))
+                loss += criterion(pred_neg, torch.zeros_like(pred_neg))
+                total_loss += float(loss) * len(target_nodes)
+                loss.backward()
+                optimizer.step()
+            loss_backward_optimizer_duration = time.time() - model_train_start_time
+            total_model_train_time += loss_backward_optimizer_duration
+            stage_durations["loss_backward_optimizer"] = loss_backward_optimizer_duration
 
             cache_edge_ratio_sum += cache.cache_edge_ratio
             cache_node_ratio_sum += cache.cache_node_ratio
             total_samples += len(target_nodes)
+            runtime_profiler.end_step(step_state, stage_durations)
+
+            if args.profile_only and runtime_profiler.is_complete():
+                if args.rank == 0:
+                    logging.info("Collected requested profiling steps; ending early.")
+                return best_e
 
             print_start = time.time()
             if (i+1) % args.print_freq == 0:
@@ -683,6 +1194,7 @@ def train(train_loader, val_loader, sampler, model, optimizer, criterion,
         training = False
         # gpu_load_thread.join()
 
+    runtime_profiler.finish()
     return best_e
 
 

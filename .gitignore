@@ -205,3 +205,6 @@ requirements.no_gnnflow.txt
 requirements.pip.txt
 src/dgnn/
 src/gnnflow/
+
+# Profiling outputs
+profiles/
